@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols, ranked</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true"></div>
+    <div>
+      <h1>Token Launch Radar</h1>
+      <p class="tagline">Pre-token protocols ranked by implied launch value — model <span id="model-version">joyboy-radar-1</span></p>
+    </div>
+  </div>
+  <div class="snapshot-meta" id="snapshot-meta"></div>
+</header>
+
+<section class="stats" id="stats" aria-label="Board summary"></section>
+
+<section class="controls" aria-label="Filters">
+  <label class="field grow">
+    <span>Search</span>
+    <input id="f-search" type="search" placeholder="Protocol name or slug…">
+  </label>
+  <label class="field">
+    <span>Category</span>
+    <select id="f-category"></select>
+  </label>
+  <label class="field">
+    <span>Chain</span>
+    <select id="f-chain"></select>
+  </label>
+  <label class="field">
+    <span>Min TVL</span>
+    <select id="f-tvl">
+      <option value="0">Any</option>
+      <option value="10000000">$10M+</option>
+      <option value="50000000">$50M+</option>
+      <option value="250000000">$250M+</option>
+      <option value="1000000000">$1B+</option>
+    </select>
+  </label>
+  <label class="field">
+    <span>Segment</span>
+    <select id="f-segment">
+      <option value="all">Whole board</option>
+      <option value="watchlist">Watchlist only</option>
+      <option value="early">Early radar only</option>
+    </select>
+  </label>
+  <label class="field">
+    <span>Sort by</span>
+    <select id="f-sort">
+      <option value="implied">Implied value</option>
+      <option value="tvl">TVL</option>
+      <option value="growth">7d growth</option>
+      <option value="age">Age</option>
+      <option value="name">Name</option>
+    </select>
+  </label>
+  <div class="view-switch" role="group" aria-label="View">
+    <button id="v-board" class="switch active" type="button">Launch board</button>
+    <button id="v-live" class="switch" type="button">Live tokens</button>
+  </div>
+</section>
+
+<section class="sandbox" aria-label="Model sandbox">
+  <div class="sandbox-head">
+    <h2>Model sandbox</h2>
+    <p>Slide to re-rank the board in your browser. The shipped board.json never changes — this is a what-if tool for reading the model.</p>
+    <button id="sandbox-reset" type="button">Reset</button>
+  </div>
+  <div class="sandbox-sliders">
+    <label class="field grow">
+      <span>Category base scale <b id="sb-base-val">×1.00</b></span>
+      <input id="sb-base" type="range" min="0.4" max="2" step="0.05" value="1">
+    </label>
+    <label class="field grow">
+      <span>Growth weight <b id="sb-growth-val">0.60</b></span>
+      <input id="sb-growth" type="range" min="0" max="1.2" step="0.05" value="0.6">
+    </label>
+  </div>
+</section>
+
+<main class="layout">
+  <section class="board-wrap">
+    <p class="row-count" id="row-count"></p>
+    <table class="board" id="board">
+      <thead>
+        <tr>
+          <th class="num">#</th>
+          <th>Protocol</th>
+          <th>Category</th>
+          <th>Chains</th>
+          <th class="num">TVL</th>
+          <th class="num">7d</th>
+          <th class="num">Implied value</th>
+          <th class="bar-cell">Signal</th>
+        </tr>
+      </thead>
+      <tbody id="board-body"></tbody>
+    </table>
+    <table class="board hidden" id="live-table">
+      <thead>
+        <tr>
+          <th>Protocol</th>
+          <th>Category</th>
+          <th>Chains</th>
+          <th class="num">TVL</th>
+          <th class="num">7d</th>
+          <th class="num">Market cap</th>
+        </tr>
+      </thead>
+      <tbody id="live-body"></tbody>
+    </table>
+    <p class="live-note hidden" id="live-note">These protocols already trade, so the radar shows the market's own value and never a model score.</p>
+  </section>
+
+  <aside class="detail" id="detail" aria-label="Protocol detail">
+    <p class="detail-empty">Pick a row to see its model breakdown and farm plan.</p>
+  </aside>
+</main>
+
+<footer class="model-doc">
+  <h2>How the model scores</h2>
+  <p id="model-formula"></p>
+  <p>Implied value is a ranking device, not a price prediction: it says where a launch would sit if the
+  market priced this protocol's book the way it prices comparable launched ones. Farm plans are generated
+  from each protocol's own record — category, first chain, TVL band and age — and are starting points for
+  your own research, not financial advice. Data: the sealed snapshot named above; this page runs fully
+  offline and fetches nothing.</p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
