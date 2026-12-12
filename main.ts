@@ -85,6 +85,8 @@ writeFileSync(
 
 process.stdout.write(
   `token radar: snapshot of ${snapshot.protocols.length} protocols (${snapshot.watchlist.length} watchlist), ` +
-    `${board.length} rows ranked (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `${board.length} rows ranked (${radar.early_size} early, ${radar.live_size} live, ${radar.funnel.excluded} excluded)\n` +
+    `token radar: held-out validation median |log error| ${radar.validation.median_abs_log_error}, ` +
+    `interval coverage ${radar.validation.interval_coverage}, AUC ${radar.validation.auc}, Brier ${radar.validation.brier}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shots.length} images), dossier.json -> ${outDir}\n`,
 );

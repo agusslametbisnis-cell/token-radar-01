@@ -13,9 +13,9 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var els = {
-    meta: $('snapshot-meta'), stats: $('stats'),
+    meta: $('snapshot-meta'), stats: $('stats'), evidence: $('evidence'),
     search: $('f-search'), category: $('f-category'), chain: $('f-chain'),
-    tvl: $('f-tvl'), segment: $('f-segment'), sort: $('f-sort'),
+    tvl: $('f-tvl'), segment: $('f-segment'), sort: $('f-sort'), verdict: $('f-verdict'),
     boardTable: $('board'), boardBody: $('board-body'),
     liveTable: $('live-table'), liveBody: $('live-body'), liveNote: $('live-note'),
     vBoard: $('v-board'), vLive: $('v-live'),
@@ -23,12 +23,12 @@
     sbBase: $('sb-base'), sbBaseVal: $('sb-base-val'),
     sbGrowth: $('sb-growth'), sbGrowthVal: $('sb-growth-val'),
     sbReset: $('sandbox-reset'),
-    formula: $('model-formula'), version: $('model-version'),
+    formula: $('model-formula'), version: $('model-version'), methodology: $('methodology'),
   };
 
   var state = {
     view: 'board',
-    search: '', category: '', chain: '', minTvl: 0, segment: 'all', sort: 'implied',
+    search: '', category: '', chain: '', minTvl: 0, segment: 'all', sort: 'implied', verdict: 'all',
     baseScale: 1, growthWeight: R.model.growth_weight,
     selected: null,
   };
@@ -82,21 +82,52 @@
       '<br>watchlist floor <b>' + fmtUsd(R.floor_usd) + '</b> TVL';
     var total = R.rows.reduce(function (a, r) { return a + r.implied_value_usd; }, 0);
     var top = R.rows[0];
+    var v = R.validation, f = R.funnel;
+    els.evidence.innerHTML =
+      '<div class="evidence-head"><h2>Evidence first: how well does this model actually do?</h2>' +
+      '<p>Category multiples are calibrated from the snapshot\u2019s own live protocols (mcap/TVL, winsorised, ' +
+      'shrunk to the global median \u00d7' + R.global_multiple + '), then validated out of sample: fitted on ' +
+      v.train_size + ' live protocols, scored on ' + v.heldout_size + ' held out by slug hash.</p></div>' +
+      '<div class="evidence-grid">' +
+      '<div class="ev"><div class="k">Held-out median |log error|</div><div class="v">' + v.median_abs_log_error +
+      '</div><div class="s">typical miss \u00d7' + v.typical_factor + ' — mcap/TVL is wildly dispersed; read the p10–p90 range</div></div>' +
+      '<div class="ev"><div class="k">Bootstrap interval coverage</div><div class="v">' + Math.round(v.interval_coverage * 100) +
+      '%</div><div class="s">of held-out actuals inside their p10–p90 range (80% nominal)</div></div>' +
+      '<div class="ev"><div class="k">AUC / Brier</div><div class="v">' + v.auc + ' / ' + v.brier +
+      '</div><div class="s">event: ' + esc(v.event) + ' (held-out rate ' + Math.round(v.event_rate_heldout * 100) + '%)</div></div>' +
+      '<div class="ev funnel"><div class="k">Coverage funnel — all ' + f.total + ' protocols accounted for</div>' +
+      '<div class="funnel-line"><b>' + f.total + '</b> snapshot \u2192 <b>' + f.watchlist + '</b> watchlist + <b>' +
+      f.early_ranked + '</b> early ranked + <b>' + f.live_token + '</b> live token + <b>' + f.excluded + '</b> excluded</div>' +
+      '<div class="s">' + f.excluded_reasons.map(function (r) { return r.count + ' ' + esc(r.reason); }).join(' · ') + '</div></div>' +
+      '</div>';
+    var farmCount = R.rows.filter(function (r) { return r.farm.verdict === 'FARM'; }).length;
+    var watchCount = R.rows.filter(function (r) { return r.farm.verdict === 'WATCH'; }).length;
     var cards = [
-      ['Board rows', R.board_size, R.watchlist_size + ' watchlist + ' + R.early_size + ' early'],
-      ['Protocols scanned', R.protocols_size, 'the whole snapshot, before any filter'],
+      ['Board rows', R.board_size, R.watchlist_size + ' watchlist + ' + R.early_size + ' early — every eligible pre-token protocol'],
+      ['Protocols scanned', R.protocols_size, 'the whole snapshot; funnel above accounts for each one'],
       ['Combined implied', fmtUsd(total), 'sum of the board\u2019s implied values'],
       ['Top signal', top ? esc(top.name) : '—', top ? fmtFull(top.implied_value_usd) + ' implied' : ''],
-      ['Live tokens aside', R.live_size, 'shown at market value, never scored'],
+      ['Farm verdicts', farmCount + ' FARM', watchCount + ' WATCH · ' + (R.board_size - farmCount - watchCount) + ' SKIP at stated capital'],
+      ['Live tokens aside', R.live_size, 'all of them, at market value, never scored'],
     ];
     els.stats.innerHTML = cards.map(function (c) {
       return '<div class="stat"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div><div class="s">' + c[2] + '</div></div>';
     }).join('');
     els.formula.innerHTML =
-      '<code>implied = TVL × category base × growth × maturity × breadth × size</code> — category base runs ' +
-      '0.21 (bridges) to 0.34 (liquid staking); growth clamps 7d change to [−50%, +100%] at weight ' +
-      R.model.growth_weight + '; maturity rises 0.55 → 1.05 over ' + R.model.maturity_days +
-      ' days; breadth adds 3% per extra chain up to 7; size adds up to 8% at $1B+ TVL.';
+      '<code>implied = TVL × calibrated category multiple × growth × maturity × breadth × size</code>';
+    var topCats = R.category_multiples.slice(0, 5).map(function (c) {
+      return esc(c.category) + ' \u00d7' + c.multiple + ' (n=' + c.live_members + ')';
+    }).join(', ');
+    els.methodology.innerHTML =
+      'Category multiples are fitted, not asserted: live protocols with positive mcap and TVL (exchanges ' +
+      'excluded, n=' + v.calibration_members + ') contribute mcap/TVL, winsorised at the 5th/95th percentile; ' +
+      'each category takes its median log-ratio shrunk toward the global median (\u00d7' + R.global_multiple +
+      ') with weight n/(n+' + R.model.shrinkage_k + '). Highest fitted multiples: ' + topCats + '. ' +
+      'Growth clamps 7d change to [\u221250%, +100%] at weight ' + R.model.growth_weight + '; maturity rises ' +
+      R.model.maturity_floor + ' \u2192 ' + (R.model.maturity_floor + R.model.maturity_range).toFixed(2) + ' over ' +
+      R.model.maturity_days + ' days; breadth adds 3% per extra chain up to 7; size adds up to 8% at $1B+ TVL. ' +
+      'Early rows are every remaining eligible pre-token protocol by model score — the watchlist rule\u2019s ' +
+      'eligibility without its floor — so above-floor protocols the watchlist left out are ranked and flagged.';
   }
 
   // ---------- filter option lists ----------
@@ -122,6 +153,7 @@
     var rows = R.rows.filter(function (r) {
       if (state.segment === 'watchlist' && !r.watchlist) return false;
       if (state.segment === 'early' && r.watchlist) return false;
+      if (state.verdict !== 'all' && r.farm.verdict !== state.verdict) return false;
       if (state.category && r.category !== state.category) return false;
       if (state.chain && r.chains.indexOf(state.chain) === -1) return false;
       if (r.tvl_usd < state.minTvl) return false;
@@ -135,6 +167,7 @@
       growth: function (a, b) { return (b.change_7d == null ? -1e9 : b.change_7d) - (a.change_7d == null ? -1e9 : a.change_7d); },
       age: function (a, b) { return (b.age_days == null ? -1 : b.age_days) - (a.age_days == null ? -1 : a.age_days); },
       name: function (a, b) { return a.name < b.name ? -1 : 1; },
+      farm: function (a, b) { return b.farm.usd_per_hour - a.farm.usd_per_hour; },
     };
     rows.sort(by[state.sort] || by.implied);
     return rows.map(function (r, i) { return { row: r, rank: i + 1, value: val(r) }; });
@@ -159,12 +192,14 @@
         '<td class="num">' + x.rank + '</td>' +
         '<td><span class="name">' + esc(r.name) + '</span>' +
         (r.watchlist ? '<span class="badge watch">Watchlist</span>' : '<span class="badge early">Early</span>') +
+        (r.above_floor_not_watchlisted ? '<span class="badge above">Above floor</span>' : '') +
         '<br><span class="slug">' + esc(r.slug) + '</span></td>' +
         '<td>' + esc(r.category || '—') + '</td>' +
         '<td>' + chainChips(r.chains) + '</td>' +
         '<td class="num">' + fmtUsd(r.tvl_usd) + '</td>' +
         '<td class="num"><span' + pct + '>' + fmtPct(r.change_7d) + '</span></td>' +
-        '<td class="num"><b>' + fmtUsd(x.value) + '</b></td>' +
+        '<td class="num"><b>' + fmtUsd(x.value) + '</b><br><span class="range">' + fmtUsd(r.implied_p10_usd) + '–' + fmtUsd(r.implied_p90_usd) + '</span></td>' +
+        '<td class="num"><b>$' + r.farm.usd_per_hour.toFixed(2) + '</b><br><span class="badge verdict-' + r.farm.verdict.toLowerCase() + '">' + r.farm.verdict + '</span></td>' +
         '<td class="bar-cell"><div class="bar"><i style="width:' + width + '%"></i></div></td>' +
         '</tr>';
     }).join('');
@@ -199,7 +234,7 @@
     var growthMult = 1 + (r.growth_pct / 100) * state.growthWeight;
     var factors = [
       ['TVL (snapshot)', fmtFull(r.tvl_usd)],
-      ['Category base — ' + (r.category || 'uncategorised'), fmtMult(r.base_multiple * state.baseScale)],
+      ['Calibrated multiple — ' + (r.category || 'uncategorised') + ' (n=' + r.calibration_members + ' live)', fmtMult(r.base_multiple * state.baseScale)],
       ['Growth — 7d ' + fmtPct(r.change_7d) + ' (clamped ' + fmtPct(r.growth_pct) + ')', fmtMult(growthMult)],
       ['Maturity — ' + (r.age_days == null ? 'age unknown' : r.age_days + ' days'), fmtMult(r.maturity_multiplier)],
       ['Breadth — ' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's'), fmtMult(r.breadth_multiplier)],
@@ -210,6 +245,8 @@
       '<p class="sub">' + esc(r.slug) + ' · board rank #' + r.rank + ' of ' + R.board_size + '</p>' +
       '<div class="big-label">Implied launch value' + (sandboxActive() ? ' (sandbox)' : '') + '</div>' +
       '<div class="big">' + fmtFull(value) + '</div>' +
+      '<p class="range-line">p10–p90 bootstrap range: <b>' + fmtFull(r.implied_p10_usd) + ' – ' + fmtFull(r.implied_p90_usd) + '</b></p>' +
+      (r.data_flags.length ? '<p class="flags">Data flags: ' + r.data_flags.map(esc).join('; ') + '</p>' : '') +
       '<table class="factors">' + factors.map(function (f) {
         return '<tr><td>' + esc(f[0]) + '</td><td>' + f[1] + '</td></tr>';
       }).join('') + '</table>' +
@@ -219,6 +256,13 @@
       '<dt>Listed</dt><dd>' + esc(r.listed_at || '—') + '</dd>' +
       '<dt>Age</dt><dd>' + (r.age_days == null ? 'unknown' : r.age_days + ' days') + '</dd>' +
       '<dt>TVL</dt><dd>' + fmtFull(r.tvl_usd) + '</dd>' +
+      '</dl>' +
+      '<h3>Farm economics — <span class="badge verdict-' + r.farm.verdict.toLowerCase() + '">' + r.farm.verdict + '</span></h3>' +
+      '<dl class="kv">' +
+      '<dt>Expected $/hour</dt><dd>$' + r.farm.usd_per_hour.toFixed(2) + '</dd>' +
+      '<dt>Expected net</dt><dd>' + fmtFull(r.farm.expected_net_usd) + ' (gross ' + fmtFull(r.farm.expected_gross_usd) + ' − gas ' + fmtFull(r.farm.gas_usd) + ')</dd>' +
+      '<dt>Launch chance (assumed)</dt><dd>' + Math.round(r.farm.launch_probability * 100) + '%</dd>' +
+      '<dt>Capital / hold / hours</dt><dd>' + fmtFull(r.farm.capital_usd) + ' · ' + r.farm.hold_days + 'd · ' + r.farm.hours.toFixed(1) + 'h</dd>' +
       '</dl>' +
       '<h3>Farm plan</h3>' +
       '<ol class="farm">' + r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol>';
@@ -246,6 +290,7 @@
     els.chain.addEventListener('change', function () { state.chain = this.value; renderBoard(); });
     els.tvl.addEventListener('change', function () { state.minTvl = Number(this.value); renderBoard(); });
     els.segment.addEventListener('change', function () { state.segment = this.value; renderBoard(); });
+    els.verdict.addEventListener('change', function () { state.verdict = this.value; renderBoard(); });
     els.sort.addEventListener('change', function () { state.sort = this.value; renderBoard(); });
     els.vBoard.addEventListener('click', function () { setView('board'); });
     els.vLive.addEventListener('click', function () { setView('live'); });
@@ -274,6 +319,7 @@
     if (p.get('category')) { state.category = p.get('category'); els.category.value = state.category; }
     if (p.get('chain')) { state.chain = p.get('chain'); els.chain.value = state.chain; }
     if (p.get('segment')) { state.segment = p.get('segment'); els.segment.value = state.segment; }
+    if (p.get('verdict')) { state.verdict = p.get('verdict'); els.verdict.value = state.verdict; }
     if (p.get('sort')) { state.sort = p.get('sort'); els.sort.value = state.sort; }
     if (p.get('tvl')) { state.minTvl = Number(p.get('tvl')) || 0; els.tvl.value = String(state.minTvl); }
   }

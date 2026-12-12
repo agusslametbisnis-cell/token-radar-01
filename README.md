@@ -1,4 +1,4 @@
-# Token Launch Radar — joyboy-radar-1
+# Token Launch Radar — joyboy-radar-2
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/agusslametbisnis-cell/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
@@ -21,30 +21,48 @@ Node 22.18+, standard library only, no install and no build step. The run writes
 output directory. Open `out/dashboard/index.html` (with `out/data.js` beside it)
 to read the radar; the page is fully static and works offline.
 
-## The model
+## The model (second edition)
 
-Every watchlist slug is on the board, plus the 170 strongest pre-token protocols
-below the watchlist floor (the early radar). Protocols that already have a token
-are never scored; the dashboard shows them apart at market value.
+The board ranks **every eligible pre-token protocol** in the snapshot — the
+watchlist rule's eligibility (no wrapped/staked/bridged products of a live token,
+no exchanges, no versioned pools) without its TVL floor: 40 watchlist + 158 early
+= 198 rows on this snapshot, with above-floor protocols the watchlist left out
+flagged. The other 560 protocols are accounted for in a coverage funnel on the
+dashboard: 416 live-token (shown apart at market value, all of them) and 144
+excluded with reasons. 40 + 158 + 416 + 144 = 758, the whole snapshot.
 
 ```
-implied = TVL × category base × growth × maturity × breadth × size
+implied = TVL × calibrated category multiple × growth × maturity × breadth × size
 ```
 
-- **Category base** — a TVL multiple per category: 0.34 liquid staking, 0.30
-  lending/CDP, 0.29 RWA, 0.27 DEX/yield, 0.24 derivatives, 0.21 bridges,
-  0.25 default.
+- **Calibrated category multiple** — fitted from the snapshot's own live protocols
+  (positive mcap and TVL, exchanges excluded, n=119): mcap/TVL winsorised at the
+  5th/95th percentile, per-category median log-ratio shrunk toward the global
+  median (×0.246) with weight n/(n+8). No hand-picked table; a category with one
+  live member (Risk Curators, ×0.325) is mostly the global median and says n=1.
+- **Held-out validation, printed on the dashboard** — fitted on 82 live protocols,
+  scored on 37 held out by slug hash: median |log error| 1.897 (typical miss
+  ×6.7), bootstrap interval coverage 57% (80% nominal), AUC 0.509 / Brier 0.271
+  for "mcap/TVL above the training median". Market cap per TVL dollar is wildly
+  dispersed, so every row carries a **p10–p90 bootstrap range** (500 seeded
+  replicates: resample calibration set, refit, rescore, add a resampled residual)
+  and the range — not the point value — is the claim.
 - **Growth** — 7-day TVL change clamped to [−50%, +100%], weight 0.60.
-- **Maturity** — 0.55 rising to 1.05 over 1,460 days of listed age
-  (unknown age counts as 270 days).
-- **Breadth** — +3% per extra chain beyond the first, up to 7.
-- **Size** — ×1.08 / 1.05 / 1.02 at TVL ≥ $1B / $250M / $50M.
+- **Maturity** — 0.55 rising to 1.05 over 1,460 days of listed age.
+- **Breadth / size** — +3% per extra chain up to 7; ×1.08/1.05/1.02 at
+  TVL ≥ $1B/$250M/$50M. Missing 7d change or listing date is flagged per row.
+- **Farm verdicts in $/hour** — each plan states expected value under explicit
+  assumptions (airdrop pool 5% of implied value, pro-rata against an effective
+  crowd of 1% of TVL, per-row launch probability, gas and hours counted):
+  FARM ≥ $15/h, WATCH $5–15/h, SKIP below — sortable and filterable. On this
+  snapshot: 3 FARM, 9 WATCH, 186 SKIP at the stated capital. Most farms are not
+  worth the hours, and the board says which few are.
 
-The dashboard states the model, breaks every row's score into these factors,
-and carries a sandbox that re-ranks the board in the browser with the base
-scale and growth weight changed. Farm plans are generated from each protocol's
-own record (category, first chain, TVL band, age) — five steps each, with a
-cost and a time.
+The dashboard leads with the validation evidence and funnel, then the board
+(implied value with p10–p90 range and farm $/h per row), a detail view with the
+factor breakdown and farm economics, filters (search, category, chain, TVL,
+segment, verdict), sorting including farm $/hour, all 416 live tokens at market
+value, and a sandbox that re-ranks in the browser without touching board.json.
 
 ## Layout
 

@@ -12,11 +12,13 @@
     <div class="brand-mark" aria-hidden="true"></div>
     <div>
       <h1>Token Launch Radar</h1>
-      <p class="tagline">Pre-token protocols ranked by implied launch value — model <span id="model-version">joyboy-radar-1</span></p>
+      <p class="tagline">Pre-token protocols ranked by implied launch value — model <span id="model-version">joyboy-radar-2</span></p>
     </div>
   </div>
   <div class="snapshot-meta" id="snapshot-meta"></div>
 </header>
+
+<section class="evidence" id="evidence" aria-label="Validation evidence and coverage funnel"></section>
 
 <section class="stats" id="stats" aria-label="Board summary"></section>
 
@@ -52,6 +54,15 @@
     </select>
   </label>
   <label class="field">
+    <span>Farm verdict</span>
+    <select id="f-verdict">
+      <option value="all">All verdicts</option>
+      <option value="FARM">FARM ($15+/h)</option>
+      <option value="WATCH">WATCH ($5–15/h)</option>
+      <option value="SKIP">SKIP (under $5/h)</option>
+    </select>
+  </label>
+  <label class="field">
     <span>Sort by</span>
     <select id="f-sort">
       <option value="implied">Implied value</option>
@@ -59,6 +70,7 @@
       <option value="growth">7d growth</option>
       <option value="age">Age</option>
       <option value="name">Name</option>
+      <option value="farm">Farm $/hour</option>
     </select>
   </label>
   <div class="view-switch" role="group" aria-label="View">
@@ -67,23 +79,6 @@
   </div>
 </section>
 
-<section class="sandbox" aria-label="Model sandbox">
-  <div class="sandbox-head">
-    <h2>Model sandbox</h2>
-    <p>Slide to re-rank the board in your browser. The shipped board.json never changes — this is a what-if tool for reading the model.</p>
-    <button id="sandbox-reset" type="button">Reset</button>
-  </div>
-  <div class="sandbox-sliders">
-    <label class="field grow">
-      <span>Category base scale <b id="sb-base-val">×1.00</b></span>
-      <input id="sb-base" type="range" min="0.4" max="2" step="0.05" value="1">
-    </label>
-    <label class="field grow">
-      <span>Growth weight <b id="sb-growth-val">0.60</b></span>
-      <input id="sb-growth" type="range" min="0" max="1.2" step="0.05" value="0.6">
-    </label>
-  </div>
-</section>
 
 <main class="layout">
   <section class="board-wrap">
@@ -97,7 +92,8 @@
           <th>Chains</th>
           <th class="num">TVL</th>
           <th class="num">7d</th>
-          <th class="num">Implied value</th>
+          <th class="num">Implied value<br><span class="th-sub">p10–p90 range</span></th>
+          <th class="num">Farm $/h<br><span class="th-sub">verdict</span></th>
           <th class="bar-cell">Signal</th>
         </tr>
       </thead>
@@ -124,14 +120,37 @@
   </aside>
 </main>
 
+<section class="sandbox" aria-label="Model sandbox">
+  <div class="sandbox-head">
+    <h2>Model sandbox</h2>
+    <p>Slide to re-rank the board in your browser. The shipped board.json never changes — this is a what-if tool for reading the model.</p>
+    <button id="sandbox-reset" type="button">Reset</button>
+  </div>
+  <div class="sandbox-sliders">
+    <label class="field grow">
+      <span>Category base scale <b id="sb-base-val">×1.00</b></span>
+      <input id="sb-base" type="range" min="0.4" max="2" step="0.05" value="1">
+    </label>
+    <label class="field grow">
+      <span>Growth weight <b id="sb-growth-val">0.60</b></span>
+      <input id="sb-growth" type="range" min="0" max="1.2" step="0.05" value="0.6">
+    </label>
+  </div>
+</section>
+
 <footer class="model-doc">
   <h2>How the model scores</h2>
   <p id="model-formula"></p>
-  <p>Implied value is a ranking device, not a price prediction: it says where a launch would sit if the
-  market priced this protocol's book the way it prices comparable launched ones. Farm plans are generated
-  from each protocol's own record — category, first chain, TVL band and age — and are starting points for
-  your own research, not financial advice. Data: the sealed snapshot named above; this page runs fully
-  offline and fetches nothing.</p>
+  <p id="methodology"></p>
+  <p>Implied value is a ranking device, not a price prediction. The p10–p90 range on every row comes from
+  500 seeded bootstrap replicates (resample the calibration set, refit, rescore, add one resampled
+  calibration residual), so it carries both estimation uncertainty and the model's own observed error —
+  which the validation strip above reports honestly: market cap per TVL dollar is wildly dispersed among
+  live protocols, so treat the range, not the point value, as the claim. Farm verdicts assume an airdrop
+  pool of 5% of implied value shared pro-rata against an effective farming crowd of 1% of TVL, the launch
+  probabilities shown per row, and the stated capital; larger capital raises $/hour roughly in proportion
+  until the crowd share binds. Plans are starting points for your own research, not financial advice.
+  Data: the sealed snapshot named above; this page runs fully offline and fetches nothing.</p>
 </footer>
 
 <script src="../data.js"></script>

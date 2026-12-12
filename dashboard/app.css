@@ -188,3 +188,40 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .model-doc { padding: 6px 24px 26px; color: var(--muted); font-size: 13.5px; max-width: 980px; }
 .model-doc h2 { color: var(--text); font-size: 15px; }
 .model-doc code { color: var(--accent); background: var(--panel-2); padding: 1px 6px; border-radius: 6px; }
+
+/* Evidence strip: validation metrics and the coverage funnel, above the board. */
+.evidence {
+  margin: 10px 24px 0;
+  background: linear-gradient(180deg, #14202e, var(--panel));
+  border: 1px solid #2c4258;
+  border-radius: var(--radius);
+  padding: 10px 14px;
+}
+.evidence-head h2 { font-size: 15px; margin: 0 0 4px; }
+.evidence-head p { margin: 0 0 8px; color: var(--muted); font-size: 13px; max-width: 1100px; }
+.evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.ev {
+  background: rgba(11, 15, 20, .45);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 11px;
+}
+.ev .k { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; }
+.ev .v { font-size: 19px; font-weight: 800; color: var(--accent); margin-top: 2px; }
+.ev .s { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.ev.funnel .funnel-line { font-size: 15px; margin-top: 4px; }
+.ev.funnel .funnel-line b { color: var(--accent-2); }
+
+.th-sub { font-size: 10.5px; text-transform: none; letter-spacing: 0; color: var(--muted); font-weight: 400; }
+.range { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.badge.above { background: rgba(96, 165, 250, .14); color: #93c5fd; border: 1px solid rgba(96, 165, 250, .45); }
+.badge.verdict-farm { background: rgba(74, 222, 128, .16); color: var(--accent-2); border: 1px solid rgba(74, 222, 128, .55); margin-left: 0; }
+.badge.verdict-watch { background: rgba(255, 180, 84, .16); color: var(--accent); border: 1px solid rgba(255, 180, 84, .55); margin-left: 0; }
+.badge.verdict-skip { background: rgba(248, 113, 113, .12); color: var(--danger); border: 1px solid rgba(248, 113, 113, .4); margin-left: 0; }
+.range-line { color: var(--muted); font-size: 13px; margin: 2px 0 0; }
+.range-line b { color: var(--text); }
+.flags { color: var(--accent); font-size: 12.5px; margin: 6px 0 0; }
