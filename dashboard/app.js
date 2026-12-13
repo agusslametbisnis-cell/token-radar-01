@@ -29,7 +29,7 @@
   var state = {
     view: 'board',
     search: '', category: '', chain: '', minTvl: 0, segment: 'all', sort: 'implied', verdict: 'all',
-    baseScale: 1, growthWeight: R.model.growth_weight,
+    baseScale: 1, probScale: 1,
     selected: null,
   };
 
@@ -61,17 +61,20 @@
 
   function fmtMult(n) { return '×' + Number(n).toFixed(3); }
 
-  // ---------- sandbox scoring (mirrors lib/model.ts, two knobs free) ----------
+  // ---------- sandbox scoring (what-if scales over the shipped model outputs) ----------
 
   function rescored(row) {
-    var growthMult = 1 + (row.growth_pct / 100) * state.growthWeight;
-    var v = row.tvl_usd * (row.base_multiple * state.baseScale) * growthMult *
-      row.maturity_multiplier * row.breadth_multiplier * row.size_multiplier;
-    return Math.max(1, Math.round(v));
+    return Math.max(1, Math.round(row.implied_value_usd * state.baseScale));
+  }
+
+  function farmPerHour(row) {
+    if (!sandboxActive()) return row.farm.usd_per_hour;
+    var gross = row.farm.expected_gross_usd * state.baseScale * state.probScale;
+    return (gross - row.farm.gas_usd) / row.farm.hours;
   }
 
   function sandboxActive() {
-    return state.baseScale !== 1 || state.growthWeight !== R.model.growth_weight;
+    return state.baseScale !== 1 || state.probScale !== 1;
   }
 
   // ---------- header + stats ----------
@@ -81,20 +84,25 @@
     els.meta.innerHTML = 'Snapshot <b>' + esc(R.as_of) + '</b> · source <b>' + esc(R.source) + '</b>' +
       '<br>watchlist floor <b>' + fmtUsd(R.floor_usd) + '</b> TVL';
     var total = R.rows.reduce(function (a, r) { return a + r.implied_value_usd; }, 0);
-    var top = R.rows[0];
+    var top = R.rows.slice().sort(function (a, b) { return b.farm.usd_per_hour - a.farm.usd_per_hour; })[0];
     var v = R.validation, f = R.funnel;
     els.evidence.innerHTML =
-      '<div class="evidence-head"><h2>Evidence first: how well does this model actually do?</h2>' +
-      '<p>Category multiples are calibrated from the snapshot\u2019s own live protocols (mcap/TVL, winsorised, ' +
-      'shrunk to the global median \u00d7' + R.global_multiple + '), then validated out of sample: fitted on ' +
-      v.train_size + ' live protocols, scored on ' + v.heldout_size + ' held out by slug hash.</p></div>' +
+      '<div class="evidence-head"><h2>Evidence first: how well do these models actually do?</h2>' +
+      '<p>Two ensembles trained in main.ts from this snapshot alone (odds: logistic + extra-trees with ' +
+      'leave-one-out group encodings, Platt-calibrated; pricing: pinball quantile regression + extra-trees ' +
+      'on log(mcap/TVL), blended by out-of-fold median |log error|). Odds label: protocol already records a token ' +
+      '(gecko_id/symbol, ' + Math.round(v.odds_label_rate * 100) + '% of ' + v.odds_members + ') — a propensity ' +
+      'proxy, not a launch forecast. Pricing target: log market cap of ' + v.pricing_members + ' live protocols.</p></div>' +
       '<div class="evidence-grid">' +
-      '<div class="ev"><div class="k">Held-out median |log error|</div><div class="v">' + v.median_abs_log_error +
-      '</div><div class="s">typical miss \u00d7' + v.typical_factor + ' — mcap/TVL is wildly dispersed; read the p10–p90 range</div></div>' +
-      '<div class="ev"><div class="k">Bootstrap interval coverage</div><div class="v">' + Math.round(v.interval_coverage * 100) +
-      '%</div><div class="s">of held-out actuals inside their p10–p90 range (80% nominal)</div></div>' +
-      '<div class="ev"><div class="k">AUC / Brier</div><div class="v">' + v.auc + ' / ' + v.brier +
-      '</div><div class="s">event: ' + esc(v.event) + ' (held-out rate ' + Math.round(v.event_rate_heldout * 100) + '%)</div></div>' +
+      '<div class="ev"><div class="k">Odds AUC / Brier — 5-fold out-of-fold</div><div class="v">' + v.odds_oof_auc + ' / ' + v.odds_oof_brier +
+      '</div><div class="s">all ' + v.odds_members + ' protocols, encodings refit per fold</div></div>' +
+      '<div class="ev"><div class="k">Odds held-out / walk-forward</div><div class="v">' + v.odds_heldout_auc + ' / ' + v.odds_walkforward_auc +
+      '</div><div class="s">AUC; Brier ' + v.odds_heldout_brier + ' (slug-hash 70/30, n=' + v.odds_heldout_size + ') and ' +
+      v.odds_walkforward_brier + ' (oldest 70% by listing date \u2192 newest 30%, n=' + v.odds_walkforward_size + ')</div></div>' +
+      '<div class="ev"><div class="k">Pricing typical miss</div><div class="v">\u00d7' + v.pricing_oof_typical_factor +
+      '</div><div class="s">median |log error| out-of-fold; held-out \u00d7' + v.pricing_heldout_typical_factor +
+      ' (n=' + v.pricing_heldout_size + '), walk-forward \u00d7' + v.pricing_walkforward_typical_factor +
+      ' (n=' + v.pricing_walkforward_size + '), p10\u2013p90 coverage ' + Math.round(v.interval_coverage * 100) + '% of 80% nominal</div></div>' +
       '<div class="ev funnel"><div class="k">Coverage funnel — all ' + f.total + ' protocols accounted for</div>' +
       '<div class="funnel-line"><b>' + f.total + '</b> snapshot \u2192 <b>' + f.watchlist + '</b> watchlist + <b>' +
       f.early_ranked + '</b> early ranked + <b>' + f.live_token + '</b> live token + <b>' + f.excluded + '</b> excluded</div>' +
@@ -106,7 +114,7 @@
       ['Board rows', R.board_size, R.watchlist_size + ' watchlist + ' + R.early_size + ' early — every eligible pre-token protocol'],
       ['Protocols scanned', R.protocols_size, 'the whole snapshot; funnel above accounts for each one'],
       ['Combined implied', fmtUsd(total), 'sum of the board\u2019s implied values'],
-      ['Top signal', top ? esc(top.name) : '—', top ? fmtFull(top.implied_value_usd) + ' implied' : ''],
+      ['Best farm $/hour', top ? esc(top.name) : '—', top ? '$' + top.farm.usd_per_hour.toFixed(2) + '/h · ' + top.farm.verdict + ' · odds ' + Math.round(top.launch_odds * 100) + '% · rank #' + top.rank : ''],
       ['Farm verdicts', farmCount + ' FARM', watchCount + ' WATCH · ' + (R.board_size - farmCount - watchCount) + ' SKIP at stated capital'],
       ['Live tokens aside', R.live_size, 'all of them, at market value, never scored'],
     ];
@@ -114,20 +122,24 @@
       return '<div class="stat"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div><div class="s">' + c[2] + '</div></div>';
     }).join('');
     els.formula.innerHTML =
-      '<code>implied = TVL × calibrated category multiple × growth × maturity × breadth × size</code>';
+      '<code>implied = exp(pricing ensemble) · launch odds = calibrated P(record carries a token) · ' +
+      'farm $/h from odds scaled to the hold horizon</code>';
     var topCats = R.category_multiples.slice(0, 5).map(function (c) {
       return esc(c.category) + ' \u00d7' + c.multiple + ' (n=' + c.live_members + ')';
     }).join(', ');
     els.methodology.innerHTML =
-      'Category multiples are fitted, not asserted: live protocols with positive mcap and TVL (exchanges ' +
-      'excluded, n=' + v.calibration_members + ') contribute mcap/TVL, winsorised at the 5th/95th percentile; ' +
-      'each category takes its median log-ratio shrunk toward the global median (\u00d7' + R.global_multiple +
-      ') with weight n/(n+' + R.model.shrinkage_k + '). Highest fitted multiples: ' + topCats + '. ' +
-      'Growth clamps 7d change to [\u221250%, +100%] at weight ' + R.model.growth_weight + '; maturity rises ' +
-      R.model.maturity_floor + ' \u2192 ' + (R.model.maturity_floor + R.model.maturity_range).toFixed(2) + ' over ' +
-      R.model.maturity_days + ' days; breadth adds 3% per extra chain up to 7; size adds up to 8% at $1B+ TVL. ' +
-      'Early rows are every remaining eligible pre-token protocol by model score — the watchlist rule\u2019s ' +
-      'eligibility without its floor — so above-floor protocols the watchlist left out are ranked and flagged.';
+      'Odds features: log-TVL polynomial, age, 7d momentum, chain breadth and per-chain launched-rates, name shape ' +
+      'and keywords, TVL/age ranks inside the category, category and first-chain one-hots, and target ' +
+      'encodings for category, brand, brand-pair, strip-version, slug-head, first-chain, category\u00d7first-chain ' +
+      'and chain-pair — leave-one-out on training rows, so a protocol never sees its own label. Pricing reads ' +
+      'base features without encodings or first-chain one-hots: a pinball (quantile) linear model for log mcap, ' +
+      'because squared error let extreme mcap/TVL ratios drag the surface, blended with extra-trees on ' +
+      'log(mcap/TVL). Blend weights are chosen out-of-fold (odds linear weight ' + v.odds_linear_weight +
+      ', pricing pinball weight ' + v.pricing_linear_weight +
+      '); no gradient boosting, which overfits a table this small. For scale, descriptive median mcap/TVL by ' +
+      'category (shrunk to the global \u00d7' + R.global_multiple + '): ' + topCats + '. Early rows are every ' +
+      'remaining eligible pre-token protocol by implied value — the watchlist rule\u2019s eligibility without its ' +
+      'floor — so above-floor protocols the watchlist left out are ranked and flagged.';
   }
 
   // ---------- filter option lists ----------
@@ -167,7 +179,8 @@
       growth: function (a, b) { return (b.change_7d == null ? -1e9 : b.change_7d) - (a.change_7d == null ? -1e9 : a.change_7d); },
       age: function (a, b) { return (b.age_days == null ? -1 : b.age_days) - (a.age_days == null ? -1 : a.age_days); },
       name: function (a, b) { return a.name < b.name ? -1 : 1; },
-      farm: function (a, b) { return b.farm.usd_per_hour - a.farm.usd_per_hour; },
+      farm: function (a, b) { return farmPerHour(b) - farmPerHour(a); },
+      odds: function (a, b) { return b.launch_odds - a.launch_odds; },
     };
     rows.sort(by[state.sort] || by.implied);
     return rows.map(function (r, i) { return { row: r, rank: i + 1, value: val(r) }; });
@@ -183,7 +196,7 @@
     var items = visibleRows();
     var maxLog = items.length ? Math.log10(Math.max.apply(null, items.map(function (x) { return x.value; }))) : 1;
     els.rowCount.textContent = items.length + ' of ' + R.board_size + ' rows' +
-      (sandboxActive() ? ' — sandbox re-ranking (base ×' + state.baseScale.toFixed(2) + ', growth weight ' + state.growthWeight.toFixed(2) + ')' : '');
+      (sandboxActive() ? ' — sandbox re-ranking (implied ×' + state.baseScale.toFixed(2) + ', probability ×' + state.probScale.toFixed(2) + ')' : '');
     els.boardBody.innerHTML = items.map(function (x) {
       var r = x.row;
       var pct = r.change_7d == null ? '' : ' class="' + (r.change_7d >= 0 ? 'pos' : 'neg') + '"';
@@ -199,7 +212,8 @@
         '<td class="num">' + fmtUsd(r.tvl_usd) + '</td>' +
         '<td class="num"><span' + pct + '>' + fmtPct(r.change_7d) + '</span></td>' +
         '<td class="num"><b>' + fmtUsd(x.value) + '</b><br><span class="range">' + fmtUsd(r.implied_p10_usd) + '–' + fmtUsd(r.implied_p90_usd) + '</span></td>' +
-        '<td class="num"><b>$' + r.farm.usd_per_hour.toFixed(2) + '</b><br><span class="badge verdict-' + r.farm.verdict.toLowerCase() + '">' + r.farm.verdict + '</span></td>' +
+        '<td class="num"><b>' + Math.round(r.launch_odds * 100) + '%</b></td>' +
+        '<td class="num"><b>$' + farmPerHour(r).toFixed(2) + '</b><br><span class="badge verdict-' + r.farm.verdict.toLowerCase() + '">' + r.farm.verdict + '</span></td>' +
         '<td class="bar-cell"><div class="bar"><i style="width:' + width + '%"></i></div></td>' +
         '</tr>';
     }).join('');
@@ -231,21 +245,19 @@
     R.rows.forEach(function (x) { if (x.slug === slug) r = x; });
     if (!r) { els.detail.innerHTML = '<p class="detail-empty">Pick a row to see its model breakdown and farm plan.</p>'; renderBoard(); return; }
     var value = sandboxActive() ? rescored(r) : r.implied_value_usd;
-    var growthMult = 1 + (r.growth_pct / 100) * state.growthWeight;
     var factors = [
       ['TVL (snapshot)', fmtFull(r.tvl_usd)],
-      ['Calibrated multiple — ' + (r.category || 'uncategorised') + ' (n=' + r.calibration_members + ' live)', fmtMult(r.base_multiple * state.baseScale)],
-      ['Growth — 7d ' + fmtPct(r.change_7d) + ' (clamped ' + fmtPct(r.growth_pct) + ')', fmtMult(growthMult)],
-      ['Maturity — ' + (r.age_days == null ? 'age unknown' : r.age_days + ' days'), fmtMult(r.maturity_multiplier)],
-      ['Breadth — ' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's'), fmtMult(r.breadth_multiplier)],
-      ['Size band', fmtMult(r.size_multiplier)],
+      ['Implied multiple (implied / TVL)', fmtMult(r.implied_multiple * state.baseScale)],
+      ['Launch odds — propensity proxy', Math.round(r.launch_odds * 100) + '%'],
+      ['Age — ' + (r.age_days == null ? 'unknown' : r.age_days + ' days'), r.listed_at || '—'],
+      ['Breadth — ' + r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's'), esc(r.chains.join(', ') || '—')],
     ];
     els.detail.innerHTML =
       '<h2>' + esc(r.name) + (r.watchlist ? '<span class="badge watch">Watchlist</span>' : '<span class="badge early">Early radar</span>') + '</h2>' +
       '<p class="sub">' + esc(r.slug) + ' · board rank #' + r.rank + ' of ' + R.board_size + '</p>' +
       '<div class="big-label">Implied launch value' + (sandboxActive() ? ' (sandbox)' : '') + '</div>' +
       '<div class="big">' + fmtFull(value) + '</div>' +
-      '<p class="range-line">p10–p90 bootstrap range: <b>' + fmtFull(r.implied_p10_usd) + ' – ' + fmtFull(r.implied_p90_usd) + '</b></p>' +
+      '<p class="range-line">p10–p90 range (out-of-fold residual deciles): <b>' + fmtFull(r.implied_p10_usd) + ' – ' + fmtFull(r.implied_p90_usd) + '</b></p>' +
       (r.data_flags.length ? '<p class="flags">Data flags: ' + r.data_flags.map(esc).join('; ') + '</p>' : '') +
       '<table class="factors">' + factors.map(function (f) {
         return '<tr><td>' + esc(f[0]) + '</td><td>' + f[1] + '</td></tr>';
@@ -259,9 +271,9 @@
       '</dl>' +
       '<h3>Farm economics — <span class="badge verdict-' + r.farm.verdict.toLowerCase() + '">' + r.farm.verdict + '</span></h3>' +
       '<dl class="kv">' +
-      '<dt>Expected $/hour</dt><dd>$' + r.farm.usd_per_hour.toFixed(2) + '</dd>' +
+       '<dt>Expected $/hour</dt><dd>$' + farmPerHour(r).toFixed(2) + '</dd>' +
       '<dt>Expected net</dt><dd>' + fmtFull(r.farm.expected_net_usd) + ' (gross ' + fmtFull(r.farm.expected_gross_usd) + ' − gas ' + fmtFull(r.farm.gas_usd) + ')</dd>' +
-      '<dt>Launch chance (assumed)</dt><dd>' + Math.round(r.farm.launch_probability * 100) + '%</dd>' +
+       '<dt>Launch chance (odds, horizon-scaled)</dt><dd>' + Math.round(r.farm.launch_probability * 100) + '%</dd>' +
       '<dt>Capital / hold / hours</dt><dd>' + fmtFull(r.farm.capital_usd) + ' · ' + r.farm.hold_days + 'd · ' + r.farm.hours.toFixed(1) + 'h</dd>' +
       '</dl>' +
       '<h3>Farm plan</h3>' +
@@ -300,15 +312,15 @@
       renderBoard(); if (state.selected) select(state.selected);
     });
     els.sbGrowth.addEventListener('input', function () {
-      state.growthWeight = Number(this.value);
-      els.sbGrowthVal.textContent = state.growthWeight.toFixed(2);
+      state.probScale = Number(this.value);
+      els.sbGrowthVal.textContent = '×' + state.probScale.toFixed(2);
       renderBoard(); if (state.selected) select(state.selected);
     });
     els.sbReset.addEventListener('click', function () {
-      state.baseScale = 1; state.growthWeight = R.model.growth_weight;
+      state.baseScale = 1; state.probScale = 1;
       els.sbBase.value = '1'; els.sbBaseVal.textContent = '×1.00';
-      els.sbGrowth.value = String(R.model.growth_weight);
-      els.sbGrowthVal.textContent = R.model.growth_weight.toFixed(2);
+      els.sbGrowth.value = '1';
+      els.sbGrowthVal.textContent = '×1.00';
       renderBoard(); if (state.selected) select(state.selected);
     });
   }

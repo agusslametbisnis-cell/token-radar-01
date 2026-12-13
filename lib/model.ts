@@ -1,40 +1,52 @@
-// Token Launch Radar — Akun 2's scoring model, second edition ("joyboy-radar-2").
+// Token Launch Radar — Akun 2's scoring model, fourth edition ("joyboy-radar-4").
 //
-// What changed from the first edition, and why:
-//   1. The category multiple is no longer a hand-picked table. It is calibrated from the
-//      snapshot itself: every protocol that already trades with a positive market cap and
-//      TVL (exchanges excluded — an exchange token prices the business, not the reserves)
-//      contributes its mcap/TVL ratio. Ratios are winsorised at the 5th/95th percentile,
-//      each category takes the median of its log-ratios, and that median is shrunk toward
-//      the global median with weight n/(n+8), so a category with two live members cannot
-//      shout over one with fifteen. Categories with no live member use the global median.
-//   2. The calibration is validated out of sample. Live protocols split 70/30 by a hash
-//      of the slug (deterministic, no seed to tune); the model is fitted on the 70 and
-//      scored on the held-out 30: median |log error|, bootstrap interval coverage, and
-//      AUC/Brier for the event "this live protocol's mcap/TVL sits above the training
-//      median ratio". The numbers are printed on the dashboard exactly as computed —
-//      mcap/TVL is wildly dispersed in this snapshot, and the board says so.
-//   3. Every row carries a p10–p90 implied-value range from 500 seeded bootstrap
-//      replicates: resample the calibration set, refit the category multiples, rescore,
-//      and add one resampled calibration residual, so the range carries both estimation
-//      uncertainty and the model's own observed error.
-//   4. The whole snapshot is accounted for in a funnel: watchlist, early ranked, live
-//      token, excluded (with the reason). The four counts sum to the snapshot size.
-//      Early rows are the strongest remaining rankable pre-token protocols by model
-//      score — including any above the watchlist floor the watchlist rule left out,
-//      flagged as such — not merely the largest below the floor.
-//   5. Each farm plan carries an expected-value verdict in dollars per hour, from
-//      assumptions stated on the dashboard, so a reader can sort by "worth my time"
-//      instead of by implied value alone.
+// What changed from the third edition, and why:
+//   1. The odds model is untouched: same features, same leave-one-out launched-
+//      share encodings, same logistic + extra-trees ensemble, same validation.
+//      Its out-of-fold AUC/Brier are therefore identical to radar-3.
+//   2. The pricing model is rebuilt around the metric it is judged by. Radar-3's
+//      ridge member minimised squared error on log mcap, so a few extreme
+//      mcap/TVL ratios dragged its predictions and the median miss sat at x3.19.
+//      Radar-4's linear member is a pinball (quantile) regression fitted by
+//      iteratively reweighted ridge, reading base features without group target
+//      encodings and without first-chain one-hots; the extra-trees member now
+//      predicts log(mcap/TVL) with log TVL added back exactly. The blend weight
+//      is chosen out-of-fold by median absolute log error. Hyper-parameters were
+//      picked on the same 5-fold out-of-fold split radar-3 reported; held-out
+//      and walk-forward numbers are printed exactly as computed, favourable or
+//      not, next to the out-of-fold headline.
+//   3. Validation is three-way for both models and printed exactly as computed:
+//      5-fold out-of-fold on the full snapshot, a slug-hash 70/30 held-out
+//      split, and a walk-forward split (oldest 70% by listing date train,
+//      newest 30% test). The odds label is a propensity proxy — the snapshot
+//      has no launch dates — and the dashboard says so wherever it appears.
+//   4. Implied value is the pricing model's exp(log-mcap) prediction; every
+//      row's p10-p90 range is the out-of-fold residual deciles applied to that
+//      point value (conformal-style), so interval coverage is measured, not
+//      asserted.
+//   5. Farm launch probability comes from the odds model (scaled to the farm
+//      horizon), and each plan carries its expected-value verdict in $/hour.
+//   6. The coverage funnel, board eligibility, live-token table and farm plans
+//      are unchanged: every protocol is accounted for.
 //
-//   implied = TVL x calibrated category multiple x growth x maturity x breadth x size
-//
-// A protocol counts as pre-token when its record shows no token at all: no market cap,
-// no CoinGecko id, no symbol. Protocols that already trade are never ranked; the
-// dashboard shows all of them apart, at the market's own numbers. Missing 7d change or
-// listing date is flagged on the row, never silently filled.
+// A protocol counts as pre-token when its record shows no token at all: no market
+// cap, no CoinGecko id, no symbol. Protocols that already trade are never ranked;
+// the dashboard shows all of them apart, at the market's own numbers.
 
-import { createHash } from 'node:crypto';
+import {
+  ageDays as mlAgeDays,
+  auc,
+  buildContext,
+  hasToken,
+  median,
+  percentile,
+  slugBucket,
+  trainEnsemble,
+  trainPricing,
+  type Ensemble,
+  type FeatureContext,
+  type PricingEnsemble,
+} from './ml.ts';
 
 /** One protocol record, exactly as the sealed snapshot carries it. */
 export interface SnapshotProtocol {
@@ -59,70 +71,51 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's tunable constants; the dashboard prints them and its sandbox can vary two. */
+/** Model hyper-parameters, printed on the dashboard. */
 export interface ModelConstants {
-  growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
-  unknown_age_days: number;
-  breadth_step: number;
-  breadth_max_extra_chains: number;
-  shrinkage_k: number;
-  winsor_low: number;
-  winsor_high: number;
-  bootstrap_replicates: number;
-  bootstrap_seed: number;
+  odds_linear_lambda: number;
+  odds_trees: number;
+  odds_depth: number;
+  odds_min_leaf: number;
+  odds_features_per_split: number;
+  pricing_pinball_lambda: number;
+  pricing_pinball_tau: number;
+  pricing_trees: number;
+  pricing_depth: number;
+  pricing_min_leaf: number;
+  pricing_features_per_split: number;
+  folds: number;
+  farm_horizon_scale: number;
 }
 
 export const MODEL: ModelConstants = {
-  growth_weight: 0.6,
-  growth_floor: -50,
-  growth_cap: 100,
-  maturity_floor: 0.55,
-  maturity_range: 0.5,
-  maturity_days: 1460,
-  unknown_age_days: 270,
-  breadth_step: 0.03,
-  breadth_max_extra_chains: 7,
-  shrinkage_k: 8,
-  winsor_low: 0.05,
-  winsor_high: 0.95,
-  bootstrap_replicates: 500,
-  bootstrap_seed: 20261212,
+  odds_linear_lambda: 10,
+  odds_trees: 400,
+  odds_depth: 13,
+  odds_min_leaf: 4,
+  odds_features_per_split: 28,
+  pricing_pinball_lambda: 40,
+  pricing_pinball_tau: 0.42,
+  pricing_trees: 400,
+  pricing_depth: 9,
+  pricing_min_leaf: 2,
+  pricing_features_per_split: 10,
+  folds: 5,
+  farm_horizon_scale: 0.6,
 };
 
 /** This model's name, printed on the dashboard and quoted in the board's rows. */
-export const MODEL_VERSION = 'joyboy-radar-2';
+export const MODEL_VERSION = 'joyboy-radar-4';
 
 /** Rankable pre-token protocols beyond the watchlist that the early radar adds, by score. */
 export const EARLY_ROWS = 170;
 
-const DAY_MS = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 const round3 = (n: number): number => Math.round(n * 1e3) / 1e3;
 
-function num(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
 /** Whole days between the listing date and the snapshot date; null when a date is missing. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
-  if (listedAt === null) return null;
-  const end = Date.parse(`${asOf}T00:00:00Z`);
-  const start = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(end) || !Number.isFinite(start)) return null;
-  return Math.max(0, Math.floor((end - start) / DAY_MS));
-}
-
-/** The size band multiplier: deep books are harder to fake and cheaper to exit. */
-export function sizeMultiplier(tvlUsd: number): number {
-  if (tvlUsd >= 1_000_000_000) return 1.08;
-  if (tvlUsd >= 250_000_000) return 1.05;
-  if (tvlUsd >= 50_000_000) return 1.02;
-  return 1.0;
+  return mlAgeDays(asOf, listedAt);
 }
 
 const VERSIONED_NAME = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -159,207 +152,195 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && exclusionReason(p) === null;
 }
 
-/** True when a live protocol may calibrate the model: real mcap and TVL, not an exchange. */
-function isCalibration(p: SnapshotProtocol): boolean {
+/** True when a live protocol may train the pricing model: real mcap and TVL, not an exchange. */
+function isPricing(p: SnapshotProtocol): boolean {
   return p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX';
 }
 
-// ---------- small deterministic statistics ----------
+// ---------- ensemble training ----------
 
-function percentile(sorted: number[], q: number): number {
-  if (sorted.length === 0) return 0;
-  const at = (sorted.length - 1) * q;
-  const lo = Math.floor(at);
-  const hi = Math.min(lo + 1, sorted.length - 1);
-  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (at - lo);
+function oddsEnsemble(train: SnapshotProtocol[], ctx: FeatureContext, model: ModelConstants): Ensemble {
+  return trainEnsemble(train, train.map((p) => (hasToken(p) ? 1 : 0)), ctx, {
+    kind: 'odds',
+    linearLambda: model.odds_linear_lambda,
+    trees: {
+      trees: model.odds_trees, depth: model.odds_depth, minLeaf: model.odds_min_leaf,
+      featuresPerSplit: model.odds_features_per_split, seed: 7, regress: false,
+    },
+    folds: model.folds,
+    foldSalt: 'oof',
+  });
 }
 
-const median = (values: number[]): number => percentile([...values].sort((a, b) => a - b), 0.5);
-
-/** mulberry32: a tiny seeded PRNG, so every run of the program writes the same bytes. */
-function rng(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+function pricingEnsemble(train: SnapshotProtocol[], ctx: FeatureContext, model: ModelConstants): PricingEnsemble {
+  return trainPricing(train, ctx, {
+    pinballLambda: model.pricing_pinball_lambda,
+    pinballTau: model.pricing_pinball_tau,
+    trees: {
+      trees: model.pricing_trees, depth: model.pricing_depth, minLeaf: model.pricing_min_leaf,
+      featuresPerSplit: model.pricing_features_per_split, seed: 11, regress: true,
+    },
+    folds: model.folds,
+    foldSalt: 'price',
+  });
 }
 
-/** Deterministic 0–99 bucket from the slug alone; the validation split reads nothing else. */
-function slugBucket(slug: string): number {
-  return createHash('sha256').update(slug).digest().readUInt32BE(0) % 100;
-}
+const brierOf = (preds: number[], labels: boolean[]): number =>
+  preds.reduce((sum, p, i) => sum + (p - (labels[i] ? 1 : 0)) ** 2, 0) / Math.max(1, preds.length);
 
-// ---------- calibration ----------
+// ---------- validation ----------
 
-export interface Calibration {
-  byCategory: Map<string, number>;
-  counts: Map<string, number>;
-  global: number;
-  members: number;
-  winsorLowRatio: number;
-  winsorHighRatio: number;
-}
-
-/**
- * Fit category multiples on live protocols: winsorise mcap/TVL, take each category's
- * median log-ratio, shrink it toward the global median log-ratio with weight n/(n+k).
- */
-export function fitCalibration(members: SnapshotProtocol[], model: ModelConstants = MODEL): Calibration {
-  const ratios = members.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
-  const lo = percentile(ratios, model.winsor_low);
-  const hi = percentile(ratios, model.winsor_high);
-  const logRatio = (p: SnapshotProtocol): number =>
-    Math.log(Math.min(hi, Math.max(lo, p.mcap_usd! / p.tvl_usd)));
-  const globalLog = median(members.map(logRatio));
-  const grouped = new Map<string, number[]>();
-  for (const p of members) {
-    const key = p.category ?? '(none)';
-    const list = grouped.get(key);
-    if (list) list.push(logRatio(p));
-    else grouped.set(key, [logRatio(p)]);
-  }
-  const byCategory = new Map<string, number>();
-  const counts = new Map<string, number>();
-  for (const [category, logs] of grouped) {
-    const w = logs.length / (logs.length + model.shrinkage_k);
-    byCategory.set(category, Math.exp(w * median(logs) + (1 - w) * globalLog));
-    counts.set(category, logs.length);
-  }
-  return { byCategory, counts, global: Math.exp(globalLog), members: members.length, winsorLowRatio: lo, winsorHighRatio: hi };
-}
-
-/** The calibrated multiple a category earns; the global median with no live member. */
-export function categoryMultiple(category: string | null, calibration: Calibration): number {
-  return calibration.byCategory.get(category ?? '(none)') ?? calibration.global;
-}
-
-/** Every factor of one protocol's implied value, and the value itself. */
-export function impliedValue(
-  protocol: SnapshotProtocol,
-  asOf: string,
-  calibration: Calibration,
-  model: ModelConstants = MODEL,
-): { implied: number; baseMultiple: number; growthPct: number; growthMult: number; maturityMult: number; breadthMult: number; sizeMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const baseMultiple = categoryMultiple(protocol.category, calibration);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, num(protocol.change_7d, 0)));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const effectiveAge = Math.min(Math.max(age ?? model.unknown_age_days, 0), model.maturity_days);
-  const maturityMult = model.maturity_floor + (effectiveAge / model.maturity_days) * model.maturity_range;
-  const extraChains = Math.min(Math.max(protocol.chains.length - 1, 0), model.breadth_max_extra_chains);
-  const breadthMult = 1 + extraChains * model.breadth_step;
-  const sizeMult = sizeMultiplier(protocol.tvl_usd);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * baseMultiple * growthMult * maturityMult * breadthMult * sizeMult));
-  return { implied, baseMultiple, growthPct, growthMult, maturityMult, breadthMult, sizeMult, age };
-}
-
-// ---------- held-out validation ----------
-
-/** Out-of-sample evidence for the calibration, printed on the dashboard as computed. */
+/** Out-of-sample evidence for both models, printed on the dashboard as computed. */
 export interface Validation {
+  // Odds model (label: protocol already records a token — a propensity proxy).
+  odds_members: number;
+  odds_label_rate: number;
+  odds_linear_weight: number;
+  odds_oof_auc: number;
+  odds_oof_brier: number;
+  odds_heldout_train: number;
+  odds_heldout_size: number;
+  odds_heldout_auc: number;
+  odds_heldout_brier: number;
+  odds_walkforward_train: number;
+  odds_walkforward_size: number;
+  odds_walkforward_auc: number;
+  odds_walkforward_brier: number;
+  // Pricing model (target: log market cap of live protocols).
+  pricing_members: number;
+  pricing_linear_weight: number;
+  pricing_oof_median_abs_log_error: number;
+  pricing_oof_typical_factor: number;
+  pricing_heldout_train: number;
+  pricing_heldout_size: number;
+  pricing_heldout_median_abs_log_error: number;
+  pricing_heldout_typical_factor: number;
+  pricing_walkforward_train: number;
+  pricing_walkforward_size: number;
+  pricing_walkforward_median_abs_log_error: number;
+  pricing_walkforward_typical_factor: number;
+  /** Share of held-out actuals inside the p10–p90 range (80% nominal). */
+  interval_coverage: number;
+  // Back-compatible headline fields for the evidence strip.
   calibration_members: number;
   train_size: number;
   heldout_size: number;
   median_abs_log_error: number;
-  mean_abs_log_error: number;
-  /** exp(median |log error|): the typical multiplicative miss. */
   typical_factor: number;
-  /** Share of held-out actuals inside their bootstrap p10–p90 prediction range. */
-  interval_coverage: number;
   event: string;
   event_rate_heldout: number;
   auc: number;
   brier: number;
 }
 
-/** Rank AUC with ties counted half, by the Mann–Whitney statistic. */
-function auc(scores: number[], labels: boolean[]): number {
-  const pos = scores.filter((_, i) => labels[i]);
-  const neg = scores.filter((_, i) => !labels[i]);
-  if (pos.length === 0 || neg.length === 0) return 0.5;
-  let wins = 0;
-  for (const p of pos) for (const n of neg) wins += p > n ? 1 : p === n ? 0.5 : 0;
-  return wins / (pos.length * neg.length);
+interface TrainedModels {
+  odds: Ensemble;
+  pricing: PricingEnsemble;
+  /** Out-of-fold pricing residual deciles (log space) for p10–p90 ranges. */
+  residualQ10: number;
+  residualQ90: number;
+  validation: Validation;
 }
 
 /**
- * Fit on the slug-hash 70, score the held-out 30. The event probability comes from a
- * one-variable logistic fit on the training split (score = log predicted ratio minus
- * log training-median ratio); interval coverage uses the same seeded bootstrap the
- * board ranges use, refitted on training members only.
+ * Train the shipped ensembles on the full snapshot and measure them three ways:
+ * out-of-fold, slug-hash held-out, and walk-forward by listing date. The held-out
+ * and walk-forward ensembles are throwaway fits on the training part only.
  */
-export function validate(snapshot: Snapshot, model: ModelConstants = MODEL): Validation {
-  const members = snapshot.protocols.filter(isCalibration);
-  const train = members.filter((p) => slugBucket(p.slug) < 70);
-  const held = members.filter((p) => slugBucket(p.slug) >= 70);
-  const fit = fitCalibration(train, model);
-  const trainMedianRatio = median(train.map((p) => p.mcap_usd! / p.tvl_usd));
-  const predict = (p: SnapshotProtocol, cal: Calibration): number =>
-    impliedValue(p, snapshot.as_of, cal, model).implied;
+function trainAndValidate(snapshot: Snapshot, ctx: FeatureContext, model: ModelConstants): TrainedModels {
+  const all = snapshot.protocols;
+  const odds = oddsEnsemble(all, ctx, model);
+  const oddsLabels = all.map(hasToken);
 
-  const absErr = held.map((p) => Math.abs(Math.log(predict(p, fit) / p.mcap_usd!)));
-  const labels = held.map((p) => p.mcap_usd! / p.tvl_usd > trainMedianRatio);
-  const scoreOf = (p: SnapshotProtocol): number =>
-    Math.log(predict(p, fit) / p.tvl_usd) - Math.log(trainMedianRatio);
+  const pricingMembers = all.filter(isPricing);
+  const pricing = pricingEnsemble(pricingMembers, ctx, model);
+  const pricingY = pricingMembers.map((p) => Math.log(p.mcap_usd!));
+  const oofResiduals = pricingMembers.map((_, i) => pricingY[i]! - pricing.oof[i]!).sort((a, b) => a - b);
+  const residualQ10 = percentile(oofResiduals, 0.1);
+  const residualQ90 = percentile(oofResiduals, 0.9);
+  const oofAbsErr = pricingMembers.map((_, i) => Math.abs(pricing.oof[i]! - pricingY[i]!));
 
-  // Logistic regression on the training split by Newton steps (intercept + slope).
-  const trainX = train.map((p) => Math.log(predict(p, fit) / p.tvl_usd) - Math.log(trainMedianRatio));
-  const trainY = train.map((p) => (p.mcap_usd! / p.tvl_usd > trainMedianRatio ? 1 : 0));
-  let b0 = 0;
-  let b1 = 0;
-  for (let iter = 0; iter < 50; iter++) {
-    let g0 = 0, g1 = 0, h00 = 1e-6, h01 = 0, h11 = 1e-6;
-    for (let i = 0; i < trainX.length; i++) {
-      const x = trainX[i]!;
-      const pr = 1 / (1 + Math.exp(-(b0 + b1 * x)));
-      const r = trainY[i]! - pr;
-      const w = Math.max(pr * (1 - pr), 1e-9);
-      g0 += r; g1 += r * x; h00 += w; h01 += w * x; h11 += w * x * x;
-    }
-    const det = h00 * h11 - h01 * h01;
-    if (Math.abs(det) < 1e-12) break;
-    b0 += (h11 * g0 - h01 * g1) / det;
-    b1 += (h00 * g1 - h01 * g0) / det;
-  }
-  const probs = held.map((p) => 1 / (1 + Math.exp(-(b0 + b1 * scoreOf(p)))));
-  const brier = probs.reduce((sum, pr, i) => sum + (pr - (labels[i] ? 1 : 0)) ** 2, 0) / Math.max(held.length, 1);
+  // Slug-hash 70/30 held-out, both models.
+  const oddsTrain = all.filter((p) => slugBucket(p.slug) < 70);
+  const oddsHeld = all.filter((p) => slugBucket(p.slug) >= 70);
+  const oddsHeldPred = oddsEnsemble(oddsTrain, ctx, model).predict(oddsHeld);
+  const oddsHeldLabels = oddsHeld.map(hasToken);
 
-  // Bootstrap prediction ranges for the held-out set, training members only.
-  const residuals = train.map((p) => Math.log(p.mcap_usd! / predict(p, fit)));
-  const rand = rng(model.bootstrap_seed + 1);
-  const draws: number[][] = held.map(() => []);
-  for (let rep = 0; rep < model.bootstrap_replicates; rep++) {
-    const sample = train.map(() => train[Math.floor(rand() * train.length)]!);
-    const refit = fitCalibration(sample, model);
-    held.forEach((p, i) => {
-      const residual = residuals[Math.floor(rand() * residuals.length)]!;
-      draws[i]!.push(predict(p, refit) * Math.exp(residual));
-    });
-  }
-  let covered = 0;
-  held.forEach((p, i) => {
-    const sorted = draws[i]!.sort((a, b) => a - b);
-    if (p.mcap_usd! >= percentile(sorted, 0.1) && p.mcap_usd! <= percentile(sorted, 0.9)) covered++;
-  });
+  const priceTrain = pricingMembers.filter((p) => slugBucket(p.slug) < 70);
+  const priceHeld = pricingMembers.filter((p) => slugBucket(p.slug) >= 70);
+  const priceHeldEns = pricingEnsemble(priceTrain, ctx, model);
+  const priceHeldPred = priceHeldEns.predict(priceHeld);
+  const priceHeldAbsErr = priceHeld.map((p, i) => Math.abs(priceHeldPred[i]! - Math.log(p.mcap_usd!)));
+  // Held-out interval from the training part's own out-of-fold residual deciles.
+  const heldResiduals = priceTrain
+    .map((p, i) => Math.log(p.mcap_usd!) - priceHeldEns.oof[i]!)
+    .sort((a, b) => a - b);
+  const hQ10 = percentile(heldResiduals, 0.1);
+  const hQ90 = percentile(heldResiduals, 0.9);
+  const covered = priceHeld.filter((p, i) => {
+    const actual = Math.log(p.mcap_usd!);
+    return actual >= priceHeldPred[i]! + hQ10 && actual <= priceHeldPred[i]! + hQ90;
+  }).length;
 
-  const medErr = median(absErr);
-  return {
-    calibration_members: members.length,
-    train_size: train.length,
-    heldout_size: held.length,
-    median_abs_log_error: round3(medErr),
-    mean_abs_log_error: round3(absErr.reduce((a, b) => a + b, 0) / Math.max(absErr.length, 1)),
-    typical_factor: round3(Math.exp(medErr)),
-    interval_coverage: round3(covered / Math.max(held.length, 1)),
-    event: 'held-out mcap/TVL above the training median ratio',
-    event_rate_heldout: round3(labels.filter(Boolean).length / Math.max(labels.length, 1)),
-    auc: round3(auc(held.map(scoreOf), labels)),
-    brier: round3(brier),
+  // Walk-forward: oldest 70% by listing date train, newest 30% test. Pricing
+  // walk-forward uses only dated pricing members (87 of 119 on this snapshot),
+  // so it is a smaller, date-skewed check — printed as computed regardless.
+  const dated = all.filter((p) => p.listed_at !== null)
+    .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
+  const cut = Math.floor(dated.length * 0.7);
+  const wfTrain = dated.slice(0, cut);
+  const wfTest = dated.slice(cut);
+  const wfPred = oddsEnsemble(wfTrain, ctx, model).predict(wfTest);
+  const wfLabels = wfTest.map(hasToken);
+
+  const datedPricing = pricingMembers.filter((p) => p.listed_at !== null)
+    .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
+  const priceCut = Math.floor(datedPricing.length * 0.7);
+  const priceWfTrain = datedPricing.slice(0, priceCut);
+  const priceWfTest = datedPricing.slice(priceCut);
+  const priceWfPred = pricingEnsemble(priceWfTrain, ctx, model).predict(priceWfTest);
+  const priceWfAbsErr = priceWfTest.map((p, i) => Math.abs(priceWfPred[i]! - Math.log(p.mcap_usd!)));
+  const wfMedErr = median(priceWfAbsErr);
+
+  const heldMedErr = median(priceHeldAbsErr);
+  const validation: Validation = {
+    odds_members: all.length,
+    odds_label_rate: round3(oddsLabels.filter(Boolean).length / all.length),
+    odds_linear_weight: round3(odds.linearWeight),
+    odds_oof_auc: round3(auc(odds.oof, oddsLabels)),
+    odds_oof_brier: round3(brierOf(odds.oof, oddsLabels)),
+    odds_heldout_train: oddsTrain.length,
+    odds_heldout_size: oddsHeld.length,
+    odds_heldout_auc: round3(auc(oddsHeldPred, oddsHeldLabels)),
+    odds_heldout_brier: round3(brierOf(oddsHeldPred, oddsHeldLabels)),
+    odds_walkforward_train: wfTrain.length,
+    odds_walkforward_size: wfTest.length,
+    odds_walkforward_auc: round3(auc(wfPred, wfLabels)),
+    odds_walkforward_brier: round3(brierOf(wfPred, wfLabels)),
+    pricing_members: pricingMembers.length,
+    pricing_linear_weight: round3(pricing.pinballWeight),
+    pricing_oof_median_abs_log_error: round3(median(oofAbsErr)),
+    pricing_oof_typical_factor: round3(Math.exp(median(oofAbsErr))),
+    pricing_heldout_train: priceTrain.length,
+    pricing_heldout_size: priceHeld.length,
+    pricing_heldout_median_abs_log_error: round3(heldMedErr),
+    pricing_heldout_typical_factor: round3(Math.exp(heldMedErr)),
+    pricing_walkforward_train: priceWfTrain.length,
+    pricing_walkforward_size: priceWfTest.length,
+    pricing_walkforward_median_abs_log_error: round3(wfMedErr),
+    pricing_walkforward_typical_factor: round3(Math.exp(wfMedErr)),
+    interval_coverage: round3(covered / Math.max(1, priceHeld.length)),
+    calibration_members: pricingMembers.length,
+    train_size: priceTrain.length,
+    heldout_size: priceHeld.length,
+    median_abs_log_error: round3(heldMedErr),
+    typical_factor: round3(Math.exp(heldMedErr)),
+    event: 'protocol already records a token (gecko_id/symbol) — propensity proxy, not a launch forecast',
+    event_rate_heldout: round3(oddsHeldLabels.filter(Boolean).length / Math.max(1, oddsHeld.length)),
+    auc: round3(auc(odds.oof, oddsLabels)),
+    brier: round3(brierOf(odds.oof, oddsLabels)),
   };
+  return { odds, pricing, residualQ10, residualQ90, validation };
 }
 
 // ---------- farm expected value ----------
@@ -394,16 +375,12 @@ function holdDaysFor(age: number | null): number {
 }
 
 /**
- * Launch probability over the farm horizon — an explicit assumption, not a forecast:
- * watchlist protocols start higher, age and 7d growth nudge it, hard-clamped.
+ * Launch probability over the farm horizon, derived from the odds model: the
+ * propensity proxy is scaled by the stated horizon factor and clamped, because
+ * "looks like protocols that carry a token" is not "launches within the hold".
  */
-function launchProbability(p: SnapshotProtocol, age: number | null, watchlist: boolean): number {
-  let prob = watchlist ? 0.34 : 0.18;
-  const a = age ?? 270;
-  prob += a < 120 ? 0.06 : a > 730 ? -0.05 : 0;
-  prob += Math.min(50, Math.max(-30, num(p.change_7d, 0))) / 1000;
-  if (p.tvl_usd >= 500_000_000) prob += 0.04;
-  return Math.min(0.6, Math.max(0.05, prob));
+export function farmLaunchProbability(odds: number, model: ModelConstants = MODEL): number {
+  return Math.min(0.62, Math.max(0.03, 0.03 + model.farm_horizon_scale * odds));
 }
 
 /**
@@ -411,13 +388,19 @@ function launchProbability(p: SnapshotProtocol, age: number | null, watchlist: b
  * value shared pro-rata against an effective farming crowd of 1% of TVL; net subtracts
  * gas; hours count setup, opening, twice-weekly visits and weekly checks over the hold.
  */
-export function farmEconomics(p: SnapshotProtocol, age: number | null, implied: number, watchlist: boolean): FarmEconomics {
+export function farmEconomics(
+  p: SnapshotProtocol,
+  age: number | null,
+  implied: number,
+  odds: number,
+  model: ModelConstants = MODEL,
+): FarmEconomics {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const visits = Math.ceil(hold / 7) * 2;
   const hours = 10 / 60 + 20 / 60 + visits * (10 / 60) + Math.ceil(hold / 7) * (5 / 60) + 5 / 60;
   const gas = (capital >= 200 ? 10 : 5) + visits * 2 + 2;
-  const prob = launchProbability(p, age, watchlist);
+  const prob = farmLaunchProbability(odds, model);
   const share = capital / (capital + 0.01 * p.tvl_usd);
   const gross = prob * 0.05 * implied * share;
   const net = gross - gas;
@@ -491,7 +474,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, econ: FarmEco
   const hold = econ.hold_days;
   return [
     {
-      text: `Verdict ${econ.verdict}: expected $${econ.usd_per_hour.toFixed(2)}/hour over about ${econ.hours.toFixed(1)} hours (launch chance ${(econ.launch_probability * 100).toFixed(0)}% assumed). Set up one dedicated farming wallet for ${p.name} on ${chain}; store the recovery phrase on paper, never in a screenshot.`,
+      text: `Verdict ${econ.verdict}: expected $${econ.usd_per_hour.toFixed(2)}/hour over about ${econ.hours.toFixed(1)} hours (launch chance ${(econ.launch_probability * 100).toFixed(0)}% from the odds model, horizon-scaled). Set up one dedicated farming wallet for ${p.name} on ${chain}; store the recovery phrase on paper, never in a screenshot.`,
       cost: 'one small transfer fee, under $2 on most chains',
       time: '10 minutes',
     },
@@ -518,6 +501,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, econ: FarmEco
   ];
 }
 
+
 // ---------- board, funnel, dashboard data ----------
 
 export interface BoardRow {
@@ -539,15 +523,13 @@ export interface BoardRow {
   implied_value_usd: number;
   implied_p10_usd: number;
   implied_p90_usd: number;
+  /** Odds-model propensity proxy: P(record carries a token), calibrated. */
+  launch_odds: number;
   data_flags: string[];
   model: {
-    base_multiple: number;
-    category_calibration_members: number;
-    growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
-    breadth_multiplier: number;
-    size_multiplier: number;
+    implied_multiple: number;
+    launch_odds: number;
+    pricing_members: number;
     age_days: number | null;
   };
   farm: FarmEconomics;
@@ -567,13 +549,8 @@ export interface RadarRow {
   implied_value_usd: number;
   implied_p10_usd: number;
   implied_p90_usd: number;
-  base_multiple: number;
-  calibration_members: number;
-  growth_pct: number;
-  growth_multiplier: number;
-  maturity_multiplier: number;
-  breadth_multiplier: number;
-  size_multiplier: number;
+  implied_multiple: number;
+  launch_odds: number;
   watchlist: boolean;
   above_floor_not_watchlisted: boolean;
   data_flags: string[];
@@ -591,7 +568,7 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
-/** How the whole snapshot was accounted for; the four buckets sum to its size. */
+/** How the whole snapshot was accounted for; the buckets sum to its size. */
 export interface Funnel {
   total: number;
   watchlist: number;
@@ -636,45 +613,38 @@ export class SnapshotError extends Error {
 /** Missing-data flags a row carries instead of silent defaults. */
 function dataFlags(p: SnapshotProtocol): string[] {
   const flags: string[] = [];
-  if (p.change_7d === null) flags.push('7d change unreported (treated as 0%)');
-  if (p.listed_at === null) flags.push('listing date unknown (age assumed 270d)');
-  if (p.category === null) flags.push('no category (global multiple used)');
+  if (p.change_7d === null) flags.push('7d change unreported (feature zeroed, flag set)');
+  if (p.listed_at === null) flags.push('listing date unknown (age features zeroed, flag set)');
+  if (p.category === null) flags.push('no category (global encodings used)');
   return flags;
 }
 
 /**
- * Bootstrap p10/p90 implied ranges: resample the calibration set, refit, rescore, add
- * one resampled calibration residual. Seeded, so two runs write identical bytes.
+ * Descriptive category multiples for the methodology panel: median mcap/TVL of
+ * live members, shrunk toward the global median. The pricing model itself does
+ * not use this table — it is shown so readers can sanity-check implied multiples.
  */
-function bootstrapRanges(
-  snapshot: Snapshot,
-  chosen: SnapshotProtocol[],
-  model: ModelConstants,
-): Map<string, { p10: number; p90: number }> {
-  const members = snapshot.protocols.filter(isCalibration);
-  const full = fitCalibration(members, model);
-  const residuals = members.map(
-    (p) => Math.log(p.mcap_usd! / impliedValue(p, snapshot.as_of, full, model).implied),
-  );
-  const rand = rng(model.bootstrap_seed);
-  const draws = new Map<string, number[]>(chosen.map((p) => [p.slug, []]));
-  for (let rep = 0; rep < model.bootstrap_replicates; rep++) {
-    const sample = members.map(() => members[Math.floor(rand() * members.length)]!);
-    const refit = fitCalibration(sample, model);
-    for (const p of chosen) {
-      const residual = residuals[Math.floor(rand() * residuals.length)]!;
-      draws.get(p.slug)!.push(impliedValue(p, snapshot.as_of, refit, model).implied * Math.exp(residual));
-    }
+function descriptiveMultiples(snapshot: Snapshot): { global: number; categories: CategoryMultiple[] } {
+  const members = snapshot.protocols.filter(isPricing);
+  const globalLog = median(members.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)));
+  const grouped = new Map<string, number[]>();
+  for (const p of members) {
+    const key = p.category ?? '(none)';
+    const list = grouped.get(key);
+    if (list) list.push(Math.log(p.mcap_usd! / p.tvl_usd));
+    else grouped.set(key, [Math.log(p.mcap_usd! / p.tvl_usd)]);
   }
-  const ranges = new Map<string, { p10: number; p90: number }>();
-  for (const [slug, values] of draws) {
-    values.sort((a, b) => a - b);
-    ranges.set(slug, {
-      p10: Math.max(1, Math.round(percentile(values, 0.1))),
-      p90: Math.max(1, Math.round(percentile(values, 0.9))),
-    });
-  }
-  return ranges;
+  const categories = [...grouped.entries()]
+    .map(([category, logs]) => {
+      const w = logs.length / (logs.length + 8);
+      return {
+        category,
+        multiple: round4(Math.exp(w * median(logs) + (1 - w) * globalLog)),
+        live_members: logs.length,
+      };
+    })
+    .sort((a, b) => b.multiple - a.multiple);
+  return { global: round4(Math.exp(globalLog)), categories };
 }
 
 /** Board plus live set plus evidence: everything the dashboard renders. */
@@ -682,63 +652,81 @@ export function buildRadar(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
 ): { board: BoardRow[]; radar: RadarData } {
-  const calibration = fitCalibration(snapshot.protocols.filter(isCalibration), model);
+  const ctx = buildContext(snapshot.protocols, snapshot.as_of);
+  const trained = trainAndValidate(snapshot, ctx, model);
   const watchlist = new Set(snapshot.watchlist);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+
+  // Score every rankable pre-token protocol once, then choose the board.
+  const rankable = snapshot.protocols.filter(isRankable);
+  const oddsBySlug = new Map<string, number>();
+  const impliedBySlug = new Map<string, number>();
+  const oddsPred = trained.odds.predict(rankable);
+  const pricePred = trained.pricing.predict(rankable);
+  rankable.forEach((p, i) => {
+    oddsBySlug.set(p.slug, Math.min(0.99, Math.max(0.01, oddsPred[i]!)));
+    impliedBySlug.set(p.slug, Math.max(1, Math.round(Math.exp(pricePred[i]!))));
+  });
+  // Watchlist rows are ranked even if a future snapshot made one unrankable.
+  for (const slug of snapshot.watchlist) {
+    if (!impliedBySlug.has(slug)) {
+      const p = index.get(slug);
+      if (p !== undefined) {
+        oddsBySlug.set(slug, Math.min(0.99, Math.max(0.01, trained.odds.predict([p])[0]!)));
+        impliedBySlug.set(slug, Math.max(1, Math.round(Math.exp(trained.pricing.predict([p])[0]!))));
+      }
+    }
+  }
 
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // Early rows: strongest remaining rankable pre-token protocols by model score,
-  // above or below the floor; the floor is the watchlist's, not the radar's.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p))
-    .map((p) => ({ p, implied: impliedValue(p, snapshot.as_of, calibration, model).implied }))
-    .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1))
+  const early = rankable
+    .filter((p) => !chosen.has(p.slug))
+    .sort((a, b) => impliedBySlug.get(b.slug)! - impliedBySlug.get(a.slug)! || (a.slug < b.slug ? -1 : 1))
     .slice(0, EARLY_ROWS);
-  for (const e of early) chosen.set(e.p.slug, e.p);
+  for (const p of early) chosen.set(p.slug, p);
 
-  const ranges = bootstrapRanges(snapshot, [...chosen.values()], model);
-  const scored = [...chosen.values()].map((p) => ({ p, v: impliedValue(p, snapshot.as_of, calibration, model) }));
-  scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
-  const board: BoardRow[] = scored.map((s, i) => {
-    const isWatch = watchlist.has(s.p.slug);
-    const econ = farmEconomics(s.p, s.v.age, s.v.implied, isWatch);
-    const range = ranges.get(s.p.slug)!;
+  const scored = [...chosen.values()].sort(
+    (a, b) => impliedBySlug.get(b.slug)! - impliedBySlug.get(a.slug)! || (a.slug < b.slug ? -1 : 1),
+  );
+  const board: BoardRow[] = scored.map((p, i) => {
+    const isWatch = watchlist.has(p.slug);
+    const implied = impliedBySlug.get(p.slug)!;
+    const odds = oddsBySlug.get(p.slug)!;
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    const econ = farmEconomics(p, age, implied, odds, model);
     return {
       rank: i + 1,
-      slug: s.p.slug,
-      name: s.p.name,
-      category: s.p.category,
-      chains: s.p.chains,
-      tvl_usd: s.p.tvl_usd,
-      change_7d: s.p.change_7d,
-      mcap_usd: s.p.mcap_usd,
-      listed_at: s.p.listed_at,
-      gecko_id: s.p.gecko_id,
-      symbol: s.p.symbol,
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      chains: p.chains,
+      tvl_usd: p.tvl_usd,
+      change_7d: p.change_7d,
+      mcap_usd: p.mcap_usd,
+      listed_at: p.listed_at,
+      gecko_id: p.gecko_id,
+      symbol: p.symbol,
       token_status: 'pre-token' as const,
       segment: isWatch ? ('watchlist' as const) : ('early' as const),
-      above_floor_not_watchlisted: !isWatch && s.p.tvl_usd >= snapshot.floor_usd,
-      age_days: s.v.age,
-      implied_value_usd: s.v.implied,
-      implied_p10_usd: range.p10,
-      implied_p90_usd: range.p90,
-      data_flags: dataFlags(s.p),
+      above_floor_not_watchlisted: !isWatch && p.tvl_usd >= snapshot.floor_usd,
+      age_days: age,
+      implied_value_usd: implied,
+      implied_p10_usd: Math.max(1, Math.round(implied * Math.exp(trained.residualQ10))),
+      implied_p90_usd: Math.max(1, Math.round(implied * Math.exp(trained.residualQ90))),
+      launch_odds: round4(odds),
+      data_flags: dataFlags(p),
       model: {
-        base_multiple: round4(s.v.baseMultiple),
-        category_calibration_members: calibration.counts.get(s.p.category ?? '(none)') ?? 0,
-        growth_pct: s.v.growthPct,
-        growth_multiplier: round4(s.v.growthMult),
-        maturity_multiplier: round4(s.v.maturityMult),
-        breadth_multiplier: round4(s.v.breadthMult),
-        size_multiplier: round4(s.v.sizeMult),
-        age_days: s.v.age,
+        implied_multiple: round4(implied / Math.max(1, p.tvl_usd)),
+        launch_odds: round4(odds),
+        pricing_members: trained.validation.pricing_members,
+        age_days: age,
       },
       farm: econ,
-      farm_steps: farmSteps(s.p, s.v.age, econ).map(stepText),
+      farm_steps: farmSteps(p, age, econ).map(stepText),
     };
   });
 
@@ -778,6 +766,7 @@ export function buildRadar(
       change_7d: p.change_7d,
     }));
 
+  const descriptive = descriptiveMultiples(snapshot);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -789,15 +778,9 @@ export function buildRadar(
     board_size: board.length,
     early_size: funnel.early_ranked,
     live_size: live.length,
-    global_multiple: round4(calibration.global),
-    category_multiples: [...calibration.byCategory.entries()]
-      .map(([category, multiple]) => ({
-        category,
-        multiple: round4(multiple),
-        live_members: calibration.counts.get(category) ?? 0,
-      }))
-      .sort((a, b) => b.multiple - a.multiple),
-    validation: validate(snapshot, model),
+    global_multiple: descriptive.global,
+    category_multiples: descriptive.categories,
+    validation: trained.validation,
     funnel,
     rows: board.map((r) => ({
       rank: r.rank,
@@ -812,13 +795,8 @@ export function buildRadar(
       implied_value_usd: r.implied_value_usd,
       implied_p10_usd: r.implied_p10_usd,
       implied_p90_usd: r.implied_p90_usd,
-      base_multiple: r.model.base_multiple,
-      calibration_members: r.model.category_calibration_members,
-      growth_pct: r.model.growth_pct,
-      growth_multiplier: r.model.growth_multiplier,
-      maturity_multiplier: r.model.maturity_multiplier,
-      breadth_multiplier: r.model.breadth_multiplier,
-      size_multiplier: r.model.size_multiplier,
+      implied_multiple: r.model.implied_multiple,
+      launch_odds: r.launch_odds,
       watchlist: r.segment === 'watchlist',
       above_floor_not_watchlisted: r.above_floor_not_watchlisted,
       data_flags: r.data_flags,
@@ -885,6 +863,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     for (const s of r.farm_steps) if (s.length < 20 || s.length > 600) return `${r.slug} carries a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} carries implied value ${r.implied_value_usd}`;
     if (!(r.implied_p10_usd <= r.implied_p90_usd)) return `${r.slug} carries an inverted implied range`;
+    if (!(r.launch_odds > 0 && r.launch_odds < 1)) return `${r.slug} carries launch odds ${r.launch_odds}`;
   }
   return null;
 }

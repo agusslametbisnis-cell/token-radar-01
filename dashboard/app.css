@@ -225,3 +225,22 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .range-line { color: var(--muted); font-size: 13px; margin: 2px 0 0; }
 .range-line b { color: var(--text); }
 .flags { color: var(--accent); font-size: 12.5px; margin: 6px 0 0; }
+
+/* Compact evidence-first layout: board rows visible in the first viewport. */
+.topbar { padding: 10px 24px 4px; }
+h1 { font-size: 21px; }
+.evidence { margin-top: 6px; padding: 8px 12px; }
+.evidence-head p { font-size: 12px; margin-bottom: 6px; }
+.evidence-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ev { padding: 6px 9px; }
+.ev .v { font-size: 17px; }
+.ev .s { font-size: 11px; line-height: 1.35; }
+.ev.funnel .funnel-line { font-size: 13px; }
+.stats { padding-top: 6px; }
+.stat { padding: 7px 11px; }
+.stat .v { font-size: 17px; }
+.stat .s { font-size: 11px; line-height: 1.35; }
+.controls { margin-top: 8px; padding: 9px 12px; }
+.layout { grid-template-columns: minmax(0, 1fr) 330px; padding-top: 10px; }
+.board th, .board td { padding: 7px 9px; font-size: 13px; }
+.bar-cell { width: 72px; }
